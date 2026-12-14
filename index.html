@@ -31,7 +31,8 @@ li button{background:none;color:inherit;padding:0 0 0 8px}
 </head>
 <body>
 <main>
-  <h1>Spin the wheel</h1>
+  <h1 id="title" style="overflow-wrap:anywhere">Spin the wheel</h1>
+  <form class="host" id="rename"><input id="newTitle" maxlength="60" placeholder="Raffle name" aria-label="Raffle name"><button>Save name</button></form>
   <div class="wheel"><canvas id="c" width="1000" height="1000" aria-label="Name wheel"></canvas></div>
   <div id="winner" aria-live="polite"></div>
   <div class="host"><button id="spin">Spin</button><button id="reset">Reset wheel</button></div>
@@ -43,7 +44,7 @@ li button{background:none;color:inherit;padding:0 0 0 8px}
   <form id="code" hidden><input id="pass" type="password" placeholder="Host passcode" aria-label="Host passcode" required><button>Sign in</button></form>
 </main>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const HOST_HASH = "16ecb1506dfad4a9", HOST_ID = "wheel-" + HOST_HASH, KEY = HOST_ID + "-state";
 const $ = id => document.getElementById(id);
@@ -57,9 +58,9 @@ function hash(t) {
 function say(text) { $("msg").textContent = text; }
 const ctx = $("c").getContext("2d");
 const colors = ["#ff5d73","#ffc43d","#2ec4a6","#4ea8ff","#b07cff","#ff8f3d"];
-let state = { names: [], spin: null }, shown = [], rot = 0, offset = 0, lastSpin = null, spinning = false, frame;
-let isHost = false, online = false, peer, conn, retry;
-const guests = new Set();
+let state = { names: [], spin: null }, shown = [], rot = 0, lastSpin = null, spinning = false, frame;
+let isHost = false, online = false, client, late = false;
+const T = "spinwheel/" + HOST_ID + "/";
 
 function draw() {
   const n = shown.length, a = 2 * Math.PI / (n || 1);
@@ -83,6 +84,7 @@ function draw() {
 }
 
 function render() {
+  $("title").textContent = state.title || "Spin the wheel";
   $("list").replaceChildren(...state.names.map(e => {
     const li = document.createElement("li");
     li.textContent = e.name;
@@ -116,7 +118,7 @@ function showSpin() {
     $("winner").textContent = "Winner: " + shown[spin.win];
     $("spin").disabled = !entries.length;
   };
-  if (Date.now() + offset - spin.at > 6000) return finish(); // old result: no replay
+  if (late) return finish(); // old result: no replay
   spinning = true; $("spin").disabled = true; $("winner").textContent = "Spinning…";
   const from = rot % turn, dist = 6 * turn + target - from, start = performance.now();
   const step = now => {
@@ -129,67 +131,67 @@ function showSpin() {
   render();
 }
 
-// HOST: this browser keeps the list and sends it to everyone
+// Everyone talks through a free public relay. The host browser owns the list.
+function connect(extra) {
+  if (client) client.end(true);
+  online = false;
+  client = mqtt.connect("wss://broker.emqx.io:8084/mqtt", { reconnectPeriod: 3000, ...extra });
+  client.on("error", () => say("Can't reach the relay server. Retrying…"));
+  client.on("offline", () => { online = false; say("Can't reach the relay server. Retrying…"); render(); });
+  return client;
+}
+function send(topic, data, retain) { client.publish(T + topic, JSON.stringify(data), { qos: 1, retain }); }
 function publish() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
-  guests.forEach(c => c.open && c.send({ state, now: Date.now() }));
+  late = false;
+  send("state", state, true);
   showSpin();
 }
 function addName(raw) {
   const name = String(raw).trim().slice(0, 30);
-  if (!name) return "";
-  if (state.names.some(e => e.name.toLowerCase() === name.toLowerCase())) return "That name is already on the wheel.";
-  if (state.names.length >= 1000) return "The wheel is full.";
+  if (!name || state.names.length >= 1000 || state.names.some(e => e.name.toLowerCase() === name.toLowerCase())) return;
   state.names.push({ id: Date.now() + Math.random().toString(36).slice(2), name });
   publish();
-  return "";
 }
 function startHost() {
-  clearTimeout(retry); if (peer) peer.destroy();
-  isHost = true; online = false; document.body.classList.add("isHost");
+  isHost = true; document.body.classList.add("isHost");
   try { state = JSON.parse(localStorage.getItem(KEY)) || state; } catch (e) {}
-  peer = new Peer(HOST_ID);
-  peer.on("open", () => { online = true; say(""); publish(); });
-  peer.on("connection", c => {
-    c.on("open", () => { guests.add(c); c.send({ state, now: Date.now() }); });
-    c.on("close", () => guests.delete(c));
-    // visitors can only add names, never spin or reset
-    c.on("data", m => { if (m && m.add) { const error = addName(m.add); if (error) c.send({ error }); } });
+  $("newTitle").value = state.title || "";
+  connect({ will: { topic: T + "live", payload: "false", qos: 1, retain: true } });
+  client.on("connect", () => {
+    online = true; say("");
+    client.subscribe(T + "add", { qos: 1 });
+    send("live", true, true);
+    publish();
   });
-  peer.on("disconnected", () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
-  peer.on("error", e => {
-    if (e.type !== "unavailable-id") return say("Could not open the wheel (" + e.type + "). Check your connection and reload.");
-    $("status").textContent = "The host wheel is open somewhere else. Close that tab; retrying…";
-    retry = setTimeout(startHost, 5000);
+  client.on("message", (topic, data) => { try { addName(JSON.parse(data).name); } catch (e) {} });
+  render();
+}
+function join() {
+  connect();
+  client.on("connect", () => { say(""); client.subscribe([T + "state", T + "live"], { qos: 1 }); });
+  client.on("message", (topic, data, packet) => {
+    let m; try { m = JSON.parse(data); } catch (e) { return; }
+    if (topic === T + "live") { online = m === true; return render(); }
+    state = m; late = packet.retain; showSpin();
   });
   render();
 }
 
-// VISITOR: connect to the host, and keep retrying
-function join() {
-  if (peer) peer.destroy();
-  online = false; render();
-  const mine = peer = new Peer();
-  const again = () => { if (mine !== peer || isHost) return; online = false; render(); clearTimeout(retry); retry = setTimeout(join, 5000); };
-  clearTimeout(retry); retry = setTimeout(join, 12000);
-  mine.on("open", () => {
-    conn = mine.connect(HOST_ID, { reliable: true });
-    conn.on("open", () => { clearTimeout(retry); online = true; render(); });
-    conn.on("data", m => {
-      if (m.error) return say(m.error);
-      state = m.state; offset = m.now - Date.now(); showSpin();
-    });
-    conn.on("close", again);
-  });
-  mine.on("error", again);
-}
+$("rename").onsubmit = e => {
+  e.preventDefault();
+  if (!isHost) return;
+  state.title = $("newTitle").value.trim();
+  publish();
+};
 
 $("add").onsubmit = e => {
   e.preventDefault();
   const name = $("name").value.trim();
   if (!name || !online) return;
-  if (isHost) { const error = addName(name); if (error) return say(error); }
-  else conn.send({ add: name });
+  if (state.names.some(x => x.name.toLowerCase() === name.toLowerCase())) return say("That name is already on the wheel.");
+  say("");
+  if (isHost) addName(name); else send("add", { name }, false);
   $("name").value = "";
 };
 
@@ -208,18 +210,18 @@ $("reset").onclick = () => {
   if (!isHost) return;
   const b = $("reset");
   if (b.textContent === "Reset wheel") { b.textContent = "Tap again to reset"; setTimeout(() => b.textContent = "Reset wheel", 3000); return; }
-  b.textContent = "Reset wheel"; state = { names: [], spin: null }; publish();
+  b.textContent = "Reset wheel"; state = { title: state.title, names: [], spin: null }; publish();
 };
 
 $("login").onclick = () => $("code").hidden = !$("code").hidden;
 $("code").onsubmit = e => {
   e.preventDefault();
   if (hash($("pass").value.trim().toLowerCase()) !== HOST_HASH) return say("Wrong passcode.");
-  if (!window.Peer) return say("The connection library was blocked. Open the page directly in your browser and turn off ad blockers.");
+  if (!window.mqtt) return say("The connection library was blocked. Open the page directly in your browser and turn off ad blockers.");
   say(""); $("code").hidden = $("login").hidden = true;
   startHost();
 };
-if (window.Peer) join();
+if (window.mqtt) join(); else say("The connection library was blocked. Try turning off ad blockers.");
 </script>
 </body>
 </html>
