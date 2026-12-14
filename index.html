@@ -36,6 +36,7 @@ li button{background:none;color:inherit;padding:0 0 0 8px}
   <div id="winner" aria-live="polite"></div>
   <div class="host"><button id="spin">Spin</button><button id="reset">Reset wheel</button></div>
   <form id="add"><input id="name" maxlength="30" placeholder="Your name" required><button>Add my name</button></form>
+  <p id="msg" role="alert"></p>
   <p id="status">Connecting…</p>
   <ul id="list"></ul>
   <button class="link" id="login">Host sign in</button>
@@ -44,8 +45,16 @@ li button{background:none;color:inherit;padding:0 0 0 8px}
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
 <script>
-const HOST_HASH = "bafd90cd94475c0fdff7018dc381a31b9ed49a70bc39f23624e3741e1f8b1766", HOST_ID = "wheel-" + HOST_HASH.slice(0, 32), KEY = HOST_ID + "-state";
+const HOST_HASH = "16ecb1506dfad4a9", HOST_ID = "wheel-" + HOST_HASH, KEY = HOST_ID + "-state";
 const $ = id => document.getElementById(id);
+function hash(t) {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (const ch of t) { const c = ch.charCodeAt(0); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (b >>> 0).toString(16).padStart(8, "0") + (a >>> 0).toString(16).padStart(8, "0");
+}
+function say(text) { $("msg").textContent = text; }
 const ctx = $("c").getContext("2d");
 const colors = ["#ff5d73","#ffc43d","#2ec4a6","#4ea8ff","#b07cff","#ff8f3d"];
 let state = { names: [], spin: null }, shown = [], rot = 0, offset = 0, lastSpin = null, spinning = false, frame;
@@ -87,7 +96,7 @@ function render() {
   }));
   const n = state.names.length;
   $("status").textContent = online ? n + (n === 1 ? " name" : " names") + " on the wheel"
-    : "Waiting for the host to open the wheel…";
+    : isHost ? "Opening the wheel…" : "Waiting for the host to open the wheel…";
   $("spin").disabled = spinning || !n;
   $("add").querySelector("button").disabled = !online;
   if (!spinning) { shown = state.names.map(e => e.name); draw(); }
@@ -140,7 +149,7 @@ function startHost() {
   isHost = true; online = false; document.body.classList.add("isHost");
   try { state = JSON.parse(localStorage.getItem(KEY)) || state; } catch (e) {}
   peer = new Peer(HOST_ID);
-  peer.on("open", () => { online = true; publish(); });
+  peer.on("open", () => { online = true; say(""); publish(); });
   peer.on("connection", c => {
     c.on("open", () => { guests.add(c); c.send({ state, now: Date.now() }); });
     c.on("close", () => guests.delete(c));
@@ -149,7 +158,7 @@ function startHost() {
   });
   peer.on("disconnected", () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
   peer.on("error", e => {
-    if (e.type !== "unavailable-id") return;
+    if (e.type !== "unavailable-id") return say("Could not open the wheel (" + e.type + "). Check your connection and reload.");
     $("status").textContent = "The host wheel is open somewhere else. Close that tab; retrying…";
     retry = setTimeout(startHost, 5000);
   });
@@ -167,7 +176,7 @@ function join() {
     conn = mine.connect(HOST_ID, { reliable: true });
     conn.on("open", () => { clearTimeout(retry); online = true; render(); });
     conn.on("data", m => {
-      if (m.error) return alert(m.error);
+      if (m.error) return say(m.error);
       state = m.state; offset = m.now - Date.now(); showSpin();
     });
     conn.on("close", again);
@@ -179,7 +188,7 @@ $("add").onsubmit = e => {
   e.preventDefault();
   const name = $("name").value.trim();
   if (!name || !online) return;
-  if (isHost) { const error = addName(name); if (error) return alert(error); }
+  if (isHost) { const error = addName(name); if (error) return say(error); }
   else conn.send({ add: name });
   $("name").value = "";
 };
@@ -196,19 +205,21 @@ $("spin").onclick = () => {
   publish();
 };
 $("reset").onclick = () => {
-  if (isHost && confirm("Remove every name from the wheel?")) { state = { names: [], spin: null }; publish(); }
+  if (!isHost) return;
+  const b = $("reset");
+  if (b.textContent === "Reset wheel") { b.textContent = "Tap again to reset"; setTimeout(() => b.textContent = "Reset wheel", 3000); return; }
+  b.textContent = "Reset wheel"; state = { names: [], spin: null }; publish();
 };
 
 $("login").onclick = () => $("code").hidden = !$("code").hidden;
-$("code").onsubmit = async e => {
+$("code").onsubmit = e => {
   e.preventDefault();
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode($("pass").value.trim()));
-  const hex = [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
-  if (hex !== HOST_HASH) return alert("Wrong passcode.");
-  $("code").hidden = $("login").hidden = true;
+  if (hash($("pass").value.trim().toLowerCase()) !== HOST_HASH) return say("Wrong passcode.");
+  if (!window.Peer) return say("The connection library was blocked. Open the page directly in your browser and turn off ad blockers.");
+  say(""); $("code").hidden = $("login").hidden = true;
   startHost();
 };
-join();
+if (window.Peer) join();
 </script>
 </body>
 </html>
