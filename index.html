@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spin the wheel</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;700;800&display=swap" rel="stylesheet">
+<style>
+[hidden]{display:none!important}
+:root{color-scheme:light;--bg:#eef1ff;--card:#fff;--ink:#1d1747;--accent:#4b32d6;--line:#c9cdee}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#15112f;--card:#221c48;--ink:#f1efff;--accent:#8f7bff;--line:#443c78}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);font-family:'Bricolage Grotesque',system-ui,sans-serif}
+main{max-width:520px;margin:auto;text-align:center}
+h1{font-size:2.4rem;font-weight:800;margin:0 0 16px}
+.wheel{position:relative}
+.wheel:before{content:"";position:absolute;top:-4px;left:50%;margin-left:-16px;border:16px solid transparent;border-top:32px solid var(--ink);z-index:1}
+canvas{width:100%;display:block}
+#winner{font-size:1.8rem;font-weight:800;min-height:2.4rem;margin:12px 0;overflow-wrap:anywhere}
+form{display:flex;gap:8px;margin:8px 0}
+input{flex:1;min-width:0;font:inherit;padding:12px;border:2px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink)}
+button{font:inherit;font-weight:700;padding:12px 18px;border:0;border-radius:10px;background:var(--accent);color:#fff;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+ul{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+li{background:var(--card);border-radius:20px;padding:5px 12px;overflow-wrap:anywhere}
+li button{background:none;color:inherit;padding:0 0 0 8px}
+.link{background:none;color:var(--ink);text-decoration:underline;font-weight:400;margin-top:24px}
+.host{display:none;gap:8px;justify-content:center;margin:12px 0}
+.isHost .host{display:flex}
+</style>
+</head>
+<body>
+<main>
+  <h1>Spin the wheel</h1>
+  <div class="wheel"><canvas id="c" width="1000" height="1000" aria-label="Name wheel"></canvas></div>
+  <div id="winner" aria-live="polite"></div>
+  <div class="host"><button id="spin">Spin</button><button id="reset">Reset wheel</button></div>
+  <form id="add"><input id="name" maxlength="30" placeholder="Your name" required><button>Add my name</button></form>
+  <p id="status">Connecting…</p>
+  <ul id="list"></ul>
+  <button class="link" id="login">Host sign in</button>
+  <form id="code" hidden><input id="pass" type="password" placeholder="Host passcode" aria-label="Host passcode" required><button>Sign in</button></form>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const HOST_HASH = "bafd90cd94475c0fdff7018dc381a31b9ed49a70bc39f23624e3741e1f8b1766", HOST_ID = "wheel-" + HOST_HASH.slice(0, 32), KEY = HOST_ID + "-state";
+const $ = id => document.getElementById(id);
+const ctx = $("c").getContext("2d");
+const colors = ["#ff5d73","#ffc43d","#2ec4a6","#4ea8ff","#b07cff","#ff8f3d"];
+let state = { names: [], spin: null }, shown = [], rot = 0, offset = 0, lastSpin = null, spinning = false, frame;
+let isHost = false, online = false, peer, conn, retry;
+const guests = new Set();
+
+function draw() {
+  const n = shown.length, a = 2 * Math.PI / (n || 1);
+  ctx.clearRect(0, 0, 1000, 1000);
+  ctx.save(); ctx.translate(500, 500); ctx.rotate(rot - Math.PI / 2);
+  for (let i = 0; i < (n || 1); i++) {
+    // avoid two same-colored neighbors where the wheel wraps around
+    const color = (i === n - 1 && n > 1 && i % colors.length === 0) ? 2 : i % colors.length;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 490, i * a, (i + 1) * a);
+    ctx.fillStyle = colors[color]; ctx.fill();
+    if (n && n <= 120) {
+      ctx.save(); ctx.rotate((i + .5) * a);
+      ctx.fillStyle = "#1d1747"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.font = `700 ${Math.max(12, Math.min(40, 1800 / n))}px 'Bricolage Grotesque',sans-serif`;
+      ctx.fillText(shown[i], 465, 0, 360);
+      ctx.restore();
+    }
+  }
+  ctx.beginPath(); ctx.arc(0, 0, 60, 0, 7); ctx.fillStyle = "#1d1747"; ctx.fill();
+  ctx.restore();
+}
+
+function render() {
+  $("list").replaceChildren(...state.names.map(e => {
+    const li = document.createElement("li");
+    li.textContent = e.name;
+    if (isHost) {
+      const x = document.createElement("button");
+      x.textContent = "✕"; x.ariaLabel = "Remove " + e.name;
+      x.onclick = () => { state.names = state.names.filter(n => n.id !== e.id); publish(); };
+      li.append(x);
+    }
+    return li;
+  }));
+  const n = state.names.length;
+  $("status").textContent = online ? n + (n === 1 ? " name" : " names") + " on the wheel"
+    : "Waiting for the host to open the wheel…";
+  $("spin").disabled = spinning || !n;
+  $("add").querySelector("button").disabled = !online;
+  if (!spinning) { shown = state.names.map(e => e.name); draw(); }
+}
+
+function showSpin() {
+  const spin = state.spin;
+  if (!spin) { cancelAnimationFrame(frame); spinning = false; lastSpin = null; $("winner").textContent = ""; render(); return; }
+  if (spin.at === lastSpin) return render();
+  lastSpin = spin.at;
+  cancelAnimationFrame(frame);
+  shown = spin.names;
+  const turn = 2 * Math.PI;
+  const target = turn - (spin.win + .5) * turn / shown.length;
+  const finish = () => {
+    rot = target; spinning = false; draw();
+    $("winner").textContent = "Winner: " + shown[spin.win];
+    $("spin").disabled = !entries.length;
+  };
+  if (Date.now() + offset - spin.at > 6000) return finish(); // old result: no replay
+  spinning = true; $("spin").disabled = true; $("winner").textContent = "Spinning…";
+  const from = rot % turn, dist = 6 * turn + target - from, start = performance.now();
+  const step = now => {
+    const p = Math.min(1, Math.max(0, (now - start) / 6000));
+    rot = from + dist * (1 - Math.pow(1 - p, 4)); draw();
+    if (p < 1) frame = requestAnimationFrame(step); else finish();
+  };
+  frame = requestAnimationFrame(step);
+
+  render();
+}
+
+// HOST: this browser keeps the list and sends it to everyone
+function publish() {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+  guests.forEach(c => c.open && c.send({ state, now: Date.now() }));
+  showSpin();
+}
+function addName(raw) {
+  const name = String(raw).trim().slice(0, 30);
+  if (!name) return "";
+  if (state.names.some(e => e.name.toLowerCase() === name.toLowerCase())) return "That name is already on the wheel.";
+  if (state.names.length >= 1000) return "The wheel is full.";
+  state.names.push({ id: Date.now() + Math.random().toString(36).slice(2), name });
+  publish();
+  return "";
+}
+function startHost() {
+  clearTimeout(retry); if (peer) peer.destroy();
+  isHost = true; online = false; document.body.classList.add("isHost");
+  try { state = JSON.parse(localStorage.getItem(KEY)) || state; } catch (e) {}
+  peer = new Peer(HOST_ID);
+  peer.on("open", () => { online = true; publish(); });
+  peer.on("connection", c => {
+    c.on("open", () => { guests.add(c); c.send({ state, now: Date.now() }); });
+    c.on("close", () => guests.delete(c));
+    // visitors can only add names, never spin or reset
+    c.on("data", m => { if (m && m.add) { const error = addName(m.add); if (error) c.send({ error }); } });
+  });
+  peer.on("disconnected", () => setTimeout(() => !peer.destroyed && peer.reconnect(), 3000));
+  peer.on("error", e => {
+    if (e.type !== "unavailable-id") return;
+    $("status").textContent = "The host wheel is open somewhere else. Close that tab; retrying…";
+    retry = setTimeout(startHost, 5000);
+  });
+  render();
+}
+
+// VISITOR: connect to the host, and keep retrying
+function join() {
+  if (peer) peer.destroy();
+  online = false; render();
+  const mine = peer = new Peer();
+  const again = () => { if (mine !== peer || isHost) return; online = false; render(); clearTimeout(retry); retry = setTimeout(join, 5000); };
+  clearTimeout(retry); retry = setTimeout(join, 12000);
+  mine.on("open", () => {
+    conn = mine.connect(HOST_ID, { reliable: true });
+    conn.on("open", () => { clearTimeout(retry); online = true; render(); });
+    conn.on("data", m => {
+      if (m.error) return alert(m.error);
+      state = m.state; offset = m.now - Date.now(); showSpin();
+    });
+    conn.on("close", again);
+  });
+  mine.on("error", again);
+}
+
+$("add").onsubmit = e => {
+  e.preventDefault();
+  const name = $("name").value.trim();
+  if (!name || !online) return;
+  if (isHost) { const error = addName(name); if (error) return alert(error); }
+  else conn.send({ add: name });
+  $("name").value = "";
+};
+
+function randomIndex(n) {
+  const limit = Math.floor(2 ** 32 / n) * n, box = new Uint32Array(1);
+  do crypto.getRandomValues(box); while (box[0] >= limit);
+  return box[0] % n;
+}
+$("spin").onclick = () => {
+  if (!isHost || spinning || !state.names.length) return;
+  const names = state.names.map(e => e.name);
+  state.spin = { names, win: randomIndex(names.length), at: Date.now() };
+  publish();
+};
+$("reset").onclick = () => {
+  if (isHost && confirm("Remove every name from the wheel?")) { state = { names: [], spin: null }; publish(); }
+};
+
+$("login").onclick = () => $("code").hidden = !$("code").hidden;
+$("code").onsubmit = async e => {
+  e.preventDefault();
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode($("pass").value.trim()));
+  const hex = [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
+  if (hex !== HOST_HASH) return alert("Wrong passcode.");
+  $("code").hidden = $("login").hidden = true;
+  startHost();
+};
+join();
+</script>
+</body>
+</html>
