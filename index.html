@@ -40,6 +40,7 @@ li button{background:none;color:inherit;padding:0 0 0 8px}
   <p id="msg" role="alert"></p>
   <p id="status">Connecting…</p>
   <ul id="list"></ul>
+  <p><small>Version 4</small></p>
   <button class="link" id="login">Host sign in</button>
   <form id="code" hidden><input id="pass" type="password" placeholder="Host passcode" aria-label="Host passcode" required><button>Sign in</button></form>
 </main>
@@ -116,7 +117,7 @@ function showSpin() {
   const finish = () => {
     rot = target; spinning = false; draw();
     $("winner").textContent = "Winner: " + shown[spin.win];
-    $("spin").disabled = !entries.length;
+    $("spin").disabled = !state.names.length;
   };
   if (late) return finish(); // old result: no replay
   spinning = true; $("spin").disabled = true; $("winner").textContent = "Spinning…";
@@ -157,22 +158,35 @@ function startHost() {
   isHost = true; document.body.classList.add("isHost");
   try { state = JSON.parse(localStorage.getItem(KEY)) || state; } catch (e) {}
   $("newTitle").value = state.title || "";
-  connect({ will: { topic: T + "live", payload: "false", qos: 1, retain: true } });
+  connect();
   client.on("connect", () => {
     online = true; say("");
     client.subscribe(T + "add", { qos: 1 });
-    send("live", true, true);
+    send("live", true, false);
     publish();
   });
-  client.on("message", (topic, data) => { try { addName(JSON.parse(data).name); } catch (e) {} });
+  let answered = 0;
+  client.on("message", (topic, data) => {
+    let m; try { m = JSON.parse(data); } catch (e) { return; }
+    if (m.name) addName(m.name);
+    else if (Date.now() - answered > 3000) { answered = Date.now(); send("live", true, false); }
+  });
   render();
+}
+let heard = 0, pinger;
+function ping() {
+  if (isHost) return clearInterval(pinger);
+  if (client.connected) send("add", { ping: 1 }, false);
+  if (online && Date.now() - heard > 20000) { online = false; render(); }
 }
 function join() {
   connect();
-  client.on("connect", () => { say(""); client.subscribe([T + "state", T + "live"], { qos: 1 }); });
+  pinger = setInterval(ping, 5000);
+  client.on("connect", () => { say(""); client.subscribe([T + "state", T + "live"], { qos: 1 }, ping); });
   client.on("message", (topic, data, packet) => {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
-    if (topic === T + "live") { online = m === true; return render(); }
+    if (!packet.retain) { heard = Date.now(); if (!online) { online = true; render(); } }
+    if (topic === T + "live") return;
     state = m; late = packet.retain; showSpin();
   });
   render();
